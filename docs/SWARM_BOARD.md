@@ -474,5 +474,8 @@ Exact params on colleague branch a034187: CPU, 5q, 10 epochs, batch 128, train-c
 **[155 | 2026-11-28] RESULTS → 4-seed dense-angle reproduction — mother (user request, complete)**
 Seeds 21/43/100/123 on DeepWeeds and ACRE, full TRAIN, 70/20/10, 5q/10ep/batch128 CPU; 8/8 runs succeeded. No repo code edited (private orchestration driver). Each run saved report.md, metrics.json, best.pt weights and paired_predictions.npz under results/dense_seeds/. DeepWeeds hybrid 0.90298±0.00411 vs paired RBF 0.90270±0.00419 → paired diff +0.0003, p_holm 0.904, inconclusive (tie). ACRE hybrid 0.97171±0.00160 vs RBF 0.97842±0.00174 → −0.671 pts on all four seeds; p_holm 0.0045 and power 0.997 but decision inconclusive because n=4 < pre-declared n=10. No advantage claim; branch still not merged. Ledger act_20261127T133228009_9f1266.
 
+**[156 | 2026-11-29] MERGE → feature/deepweeds-dense-angle into main — mother (user request)**
+Merged colleague branch a034187 with `--no-ff` as merge commit 10a40fe after review and 8-run reproduction. Clean merge (8 files, +496/−25): dense_statevector.py, run_dense_hybrid.py, test_dense_statevector.py, DENSE_HYBRID_RUN.md plus hybrid/ablate/evaluate/train modifications. Post-merge gate: central verifier ALL CHECKS PASSED (283 passed, 20 skipped, exit 0); quantum verifier PASSED (47 passed). Results from the 4-seed runs were already pushed at 32619db. Pushing merged main now.
+
 **Gate rule:** a D is not accepted until the central verifier passes and a Critic audit
 returns PASS. Mother commits D-by-D after the gate.
