@@ -129,8 +129,8 @@ def main():
             sub.set_defaults(train_cap=0)
             continue
         sub.add_argument("--qubits", type=int, choices=range(4, 21), default=5)
-        sub.add_argument("--encoding", choices=["amplitude", "dense_angle"], default="dense_angle")
-        sub.add_argument("--arm", choices=["hybrid", "classical", "replacement"], default="hybrid")
+        sub.add_argument("--encoding", choices=["amplitude", "dense_angle", "pauli_reupload"], default="dense_angle")
+        sub.add_argument("--arm", choices=["hybrid", "classical", "replacement", "product"], default="hybrid")
         sub.add_argument("--epochs", type=int, default=2 if mode == "demo" else 30)
         sub.add_argument("--layers", type=int, default=2)
         sub.add_argument("--batch-size", type=int, default=8)

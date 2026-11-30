@@ -29,6 +29,8 @@ parameter-free amplitude-embedding kernel either.
 
 The dense_angle option keeps the classical branch and fusion design. It maps
 the feature row to two angles per wire and fuses one Z reading per wire.
+The pauli_reupload option repeats an input angle, entangles alternating
+neighbours with CZ, and fuses X, Y, Z and neighbouring ZZ readings.
 This path uses a differentiable PyTorch statevector on CPU or CUDA. The
 original amplitude path described above remains the default.
 
@@ -177,9 +179,10 @@ else:
     class ClassicalReplacement(nn.Module):
         """A nonlinear ring with the same trainable parameter count as the circuit."""
 
-        def __init__(self, qubits: int, layers: int) -> None:
+        def __init__(self, qubits: int, layers: int, expanded: bool = False) -> None:
             super().__init__()
             self.qubits = qubits
+            self.expanded = expanded
             self.weights = nn.Parameter(torch.empty(layers, qubits, 3))
             nn.init.uniform_(self.weights, -0.3, 0.3)
 
@@ -189,6 +192,8 @@ else:
                 local, neighbor, bias = weights.unbind(-1)
                 offset = 1 + depth % (self.qubits - 1)
                 state = torch.tanh(local * state + neighbor * (state.roll(offset, 1) + second) + bias)
+            if self.expanded:
+                return torch.cat((state, second, state * second, state * state.roll(1, 1)), 1)
             return state
 
     class HybridModel(nn.Module):  # type: ignore[no-redef]
@@ -200,6 +205,7 @@ else:
             super().__init__()
             self.feature_dim = int(feature_dim)
             self.n_classes = int(n_classes)
+            self.select_binary_weed = bool(_cfg_get(cfg, "select_binary_weed", False))
             self.qubits = int(_cfg_get(cfg, "qubits", 4))
             self.hidden_dim = int(hidden if hidden is not None else _cfg_get(cfg, "hybrid_hidden", 64))
 
@@ -211,23 +217,34 @@ else:
                 nn.Linear(self.feature_dim, self.hidden_dim),
                 nn.ReLU(),
             )
+            self.feature_dropout = nn.Dropout(float(_cfg_get(cfg, "feature_dropout", 0.0)))
 
             # --- quantum branch: trainable adapter + small variational QNN ---
             self.arm = _cfg_get(cfg, "arm", "hybrid")
-            if self.arm not in {"hybrid", "classical", "replacement"}:
+            if self.arm not in {"hybrid", "classical", "replacement", "product"}:
                 raise ValueError("Unknown hybrid comparison arm")
-            dense = _cfg_get(cfg, "embedding", "amplitude") == "dense_angle"
+            embedding = _cfg_get(cfg, "embedding", "amplitude")
+            pauli = embedding == "pauli_reupload"
+            dense = pauli or embedding == "dense_angle"
+            if self.arm == "product" and not pauli:
+                raise ValueError("The no-entangler control requires pauli_reupload")
             if dense:
                 self.register_buffer("feature_mean", torch.zeros(self.feature_dim))
                 self.register_buffer("feature_scale", torch.ones(self.feature_dim))
             self.quantum_width = self.qubits if dense else self.n_classes
+            if pauli:
+                self.quantum_width = 4 * self.qubits
             if self.arm == "classical":
                 self.quantum_width = 0
                 self.qnn = nn.Identity()
             elif self.arm == "replacement":
                 if not dense:
                     raise ValueError("The classical replacement requires dense_angle")
-                self.qnn = ClassicalReplacement(self.qubits, int(_cfg_get(cfg, "layers", 2)))
+                self.qnn = ClassicalReplacement(self.qubits, int(_cfg_get(cfg, "layers", 2)), expanded=pauli)
+            elif pauli:
+                from qmlpipe.dense_statevector import PauliReupload
+
+                self.qnn = PauliReupload(self.qubits, int(_cfg_get(cfg, "layers", 2)), self.arm == "hybrid")
             elif dense:
                 from qmlpipe.dense_statevector import DenseStatevector
 
@@ -242,7 +259,7 @@ else:
             # --- fusion ---
             self.classifier = nn.Linear(self.hidden_dim + self.quantum_width, self.n_classes)
 
-            self.architecture = (f"{self.arm}: dense-angle hybrid experiment, {self.quantum_width} auxiliary features"
+            self.architecture = (f"{self.arm}: {embedding} hybrid experiment, {self.quantum_width} auxiliary features"
                                  if dense else ARCHITECTURE["description"])
             # Sealed-TEST guard: incremented only by evaluate_once().  Validation
             # logits are collected through the private helper below instead.
@@ -259,6 +276,7 @@ else:
             x = x.to(self.classifier.weight.device)
             if hasattr(self, "feature_mean"):
                 x = (x - self.feature_mean) / self.feature_scale
+            x = self.feature_dropout(x)
             classical = self.classical(x)
             quantum = self.qnn(self.quantum_adapter(x)) if self.quantum_width else x[:, :0]
             if isinstance(quantum, (tuple, list)):  # defensive: QNN returns (B, 2)
@@ -349,6 +367,11 @@ def _predict_logits(model: Any, X: Any, batch_size: int = 256) -> np.ndarray:
     return np.concatenate(chunks, axis=0) if chunks else np.empty((0, model.n_classes), dtype=np.float64)
 
 
+def weed_logits(species_logits):
+    """Collapse negative (column zero) versus any target species in probability space."""
+    return torch.stack((species_logits[:, 0], torch.logsumexp(species_logits[:, 1:], dim=1)), dim=1)
+
+
 def train_hybrid_from_features(
     X_train: Any,
     y_train: Any,
@@ -382,7 +405,10 @@ def train_hybrid_from_features(
     if np.unique(y_fit).size < 2:
         raise ValueError("TRAIN must contain both classes (single-class collapse is inadmissible)")
 
-    model = build_hybrid_model(cfg, X_fit.shape[1], n_classes=2)
+    classes = int(_cfg_get(cfg, "n_classes", 2))
+    if not np.array_equal(np.unique(y_fit), np.arange(classes)):
+        raise ValueError("Training data must contain every configured class, numbered from zero")
+    model = build_hybrid_model(cfg, X_fit.shape[1], n_classes=classes)
     if hasattr(model, "feature_mean"):
         # Frozen PlantNet coordinates can have very different scales. Fit on
         # the actual training subset, and store the transform in the checkpoint.
@@ -406,8 +432,12 @@ def train_hybrid_from_features(
 
     from qmlpipe.losses import class_weights_from_labels
 
-    weights = class_weights_from_labels(y_fit, n_classes=2, mode=class_weight_mode).to(device)
+    weights = class_weights_from_labels(y_fit, n_classes=classes, mode=class_weight_mode).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    mixup = float(_cfg_get(cfg, "feature_mixup", 0.0))
+    if mixup < 0:
+        raise ValueError("feature_mixup must be nonnegative")
+    augment_rng = np.random.default_rng(int(seed))
 
     generator = torch.Generator().manual_seed(int(seed))
     dataset = torch.utils.data.TensorDataset(torch.from_numpy(X_fit), torch.from_numpy(y_fit))
@@ -440,8 +470,16 @@ def train_hybrid_from_features(
             if max_batches and n_batches >= max_batches:
                 break
             optimizer.zero_grad(set_to_none=True)
+            labels = labels.to(device)
+            if mixup > 0:
+                permutation = torch.from_numpy(augment_rng.permutation(len(features)))
+                fraction = float(augment_rng.beta(mixup, mixup))
+                features = torch.lerp(features[permutation], features, fraction)
             logits = model(features)
-            loss = F.cross_entropy(logits, labels.to(device), weight=weights)
+            loss = F.cross_entropy(logits, labels, weight=weights)
+            if mixup > 0:
+                peer_loss = F.cross_entropy(logits, labels[permutation.to(device)], weight=weights)
+                loss = fraction * loss + (1.0 - fraction) * peer_loss
             loss.backward()
             if epoch == 0 and n_batches == 0:
                 history["classical_grad_norm"] = _grad_norm(model.classical.parameters())
@@ -457,10 +495,13 @@ def train_hybrid_from_features(
 
         val_loss, val_accuracy = None, None
         if len(y_valid):
-            val_logits = _predict_logits(model, X_valid, batch_size=batch_size)
+            val_logits = torch.from_numpy(_predict_logits(model, X_valid, batch_size=batch_size))
             yv = torch.as_tensor(y_valid)
-            val_loss = float(F.cross_entropy(torch.as_tensor(val_logits), yv).item())
-            val_accuracy = float((val_logits.argmax(axis=1) == y_valid).mean())
+            if classes > 2 and _cfg_get(cfg, "select_binary_weed", False):
+                val_logits = weed_logits(val_logits)
+                yv = (yv > 0).long()
+            val_loss = float(F.cross_entropy(val_logits, yv).item())
+            val_accuracy = float((val_logits.argmax(1) == yv).double().mean())
         entry = {
             "epoch": int(epoch),
             "n_batches": int(n_batches),
@@ -519,6 +560,11 @@ def evaluate_once(model: Any, X_test: Any, y_test: Any) -> dict:
         raise ValueError("X_test width does not match the model's feature_dim")
 
     logits = _predict_logits(model, X_te)
+    if logits.shape[1] > 2:
+        if not getattr(model, "select_binary_weed", False):
+            raise ValueError("Binary evaluation of species logits requires select_binary_weed")
+        logits = weed_logits(torch.from_numpy(logits)).numpy()
+        y_te = (y_te > 0).astype(np.int64)
     shifted = logits - logits.max(axis=1, keepdims=True)
     exponentials = np.exp(shifted)
     probability = exponentials / exponentials.sum(axis=1, keepdims=True)
