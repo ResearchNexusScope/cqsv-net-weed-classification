@@ -477,5 +477,8 @@ Seeds 21/43/100/123 on DeepWeeds and ACRE, full TRAIN, 70/20/10, 5q/10ep/batch12
 **[156 | 2026-11-29] MERGE → feature/deepweeds-dense-angle into main — mother (user request)**
 Merged colleague branch a034187 with `--no-ff` as merge commit 10a40fe after review and 8-run reproduction. Clean merge (8 files, +496/−25): dense_statevector.py, run_dense_hybrid.py, test_dense_statevector.py, DENSE_HYBRID_RUN.md plus hybrid/ablate/evaluate/train modifications. Post-merge gate: central verifier ALL CHECKS PASSED (283 passed, 20 skipped, exit 0); quantum verifier PASSED (47 passed). Results from the 4-seed runs were already pushed at 32619db. Pushing merged main now.
 
+**[157 | 2026-11-30] RESULTS → confusion matrices — mother (user request)**
+Computed per-seed and pooled 2x2 confusion matrices from the eight runs' paired_predictions.npz for both dense-angle hybrid and paired RBF. DeepWeeds pooled hybrid [[6530,678],[681,6119]] vs RBF [[6458,750],[613,6187]] (0.902984 vs 0.902698); ACRE pooled hybrid [[4375,442],[835,39488]] vs RBF [[4038,779],[195,40128]] (0.971710 vs 0.978423). Saved to results/dense_seeds/CONFUSION_MATRICES.md with class-wise recall interpretation. No advantage claim.
+
 **Gate rule:** a D is not accepted until the central verifier passes and a Critic audit
 returns PASS. Mother commits D-by-D after the gate.
