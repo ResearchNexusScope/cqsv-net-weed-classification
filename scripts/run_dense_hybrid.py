@@ -1,4 +1,10 @@
-"""Train the existing CQSV-Net hybrid and compare its locked predictions on DeepWeeds."""
+"""Train the CQSV-Net dense hybrid and score it on DeepWeeds or ACRE.
+
+Both datasets are binary crop/weed tasks. Every run writes the full
+classification report from :func:`experiments.metrics.write_metrics_report`
+(confusion matrices, per-class precision/recall/F1, PR-AUC, MCC, kappa and
+diagnostic plots) next to ``metrics.json``.
+"""
 import argparse
 import hashlib
 import json
@@ -35,6 +41,14 @@ def split_digest(data):
     return digest.hexdigest()
 
 
+def softmax(logits):
+    """Row-wise softmax in float64 so probabilities sum to one for log loss."""
+    values = np.asarray(logits, dtype=np.float64)
+    shifted = values - values.max(axis=1, keepdims=True)
+    exponentials = np.exp(shifted)
+    return exponentials / exponentials.sum(axis=1, keepdims=True)
+
+
 def paired_rbf(x_train, y_train, x_eval, truth, predicted, seed):
     rbf = fp._make_estimator("rbf", seed)
     rbf.fit(x_train, y_train)
@@ -46,16 +60,28 @@ def paired_rbf(x_train, y_train, x_eval, truth, predicted, seed):
                           difference_points=float(100 * (correct.mean() - baseline_correct.mean())))
 
 
+DATASET_NAMES = {
+    "deepweeds": ("DeepWeeds", ["non-weed", "weed"]),
+    "acre": ("ACRE Crop-Weed Dataset", ["crop", "weed"]),
+}
+
+
 def run(args):
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but this PyTorch installation cannot access a GPU.")
     final = args.mode == "final"
     demo = args.mode == "demo"
+    dataset_key = "deepweeds" if demo else str(args.dataset).lower()
+    if dataset_key not in DATASET_NAMES:
+        raise ValueError(f"Unsupported dataset {dataset_key!r}; expected one of {sorted(DATASET_NAMES)}")
+    dataset_display, class_names = DATASET_NAMES[dataset_key]
     if final:
         checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-        if checkpoint.get("dataset") != "DeepWeeds" or checkpoint["train_cap"]["cap_applied"]:
-            raise ValueError("Final evaluation requires a full-training DeepWeeds validation checkpoint.")
+        if checkpoint.get("dataset") != dataset_display or checkpoint["train_cap"]["cap_applied"]:
+            raise ValueError(
+                f"Final evaluation requires a full-training {dataset_display} validation checkpoint."
+            )
         cfg = dict(checkpoint["config"], torch_device=args.device)
     else:
         cfg = dict(qubits=args.qubits, layers=args.layers, epochs=args.epochs, seed=args.seed,
@@ -67,7 +93,7 @@ def run(args):
         raise ValueError("The legacy amplitude comparison supports CPU with at most 10 qubits.")
     seed = cfg["seed"]
     data = demo_features(seed) if demo else fp.cache_features(
-        "deepweeds", "plantnet", root=args.root, cache_dir=args.cache_dir, seed=cfg["split_seed"])
+        dataset_key, "plantnet", root=args.root, cache_dir=args.cache_dir, seed=cfg["split_seed"])
     digest = None if demo else split_digest(data)
     x, y = data["X"], data["y"]
     if final and checkpoint["split_digest"] != digest:
@@ -85,7 +111,11 @@ def run(args):
     split = "test" if final else "val"
     logits = hybrid._predict_logits(model, x[split], cfg["batch_size"])
     predictions = logits.argmax(axis=1)
-    report = dict(mode=args.mode, dataset="synthetic fixture" if demo else "DeepWeeds",
+    probabilities = softmax(logits)
+    names = class_names if not demo else ["negative", "positive"]
+    from experiments.metrics import write_metrics_report
+
+    report = dict(mode=args.mode, dataset="synthetic fixture" if demo else dataset_display,
                   backbone="synthetic 512D features" if demo else "PlantNet", task="binary",
                   config=cfg, train_cap=cap, history=history, split=split,
                   torch_version=str(torch.__version__), n=len(predictions),
@@ -99,7 +129,8 @@ def run(args):
         baseline, report["paired_plantnet_rbf"] = paired_rbf(
             train_x, train_y, x[split], y[split], predictions, seed)
         np.savez_compressed(args.output / "paired_predictions.npz", sample_ids=data["sample_ids"][split],
-                            labels=y[split], model=predictions, rbf=baseline, logits=logits)
+                            labels=y[split], model=predictions, rbf=baseline, logits=logits,
+                            probabilities=probabilities)
     if args.output:
         if not final:
             torch.save({"config": cfg, "dataset": report["dataset"], "feature_dim": int(train_x.shape[1]),
@@ -107,6 +138,15 @@ def run(args):
                         "history": history}, args.output / "best.pt")
         else:
             report["checkpoint"] = str(args.checkpoint)
+        artifact = write_metrics_report(
+            args.output, y[split], predictions, y_score=probabilities, class_names=names,
+            prefix=f"{dataset_key}_{split}", title=f"{report['dataset']} {split}")
+        report["metrics"] = artifact["metrics"]
+        report["metric_artifacts"] = artifact["paths"]
+        sample_ids = data.get("sample_ids", {}).get(split) if not demo else np.arange(len(predictions))
+        np.savez_compressed(args.output / f"{dataset_key}_{split}_predictions.npz",
+                            sample_ids=sample_ids, labels=y[split], predictions=predictions,
+                            logits=logits, probabilities=probabilities)
         (args.output / "metrics.json").write_text(
             json.dumps(fp._json_safe(report), indent=2, allow_nan=False), encoding="utf8")
     print(json.dumps({k: v for k, v in report.items() if k not in {"history", "split_provenance"}}))
@@ -122,7 +162,9 @@ def main():
         sub.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
         sub.add_argument("--output", type=Path, required=mode != "demo", help="new results directory")
         if mode != "demo":
-            sub.add_argument("--root", help="dataset root used by the existing DeepWeeds loader")
+            sub.add_argument("--dataset", choices=["deepweeds", "acre"], default="deepweeds",
+                             help="binary crop/weed dataset to featurise and evaluate")
+            sub.add_argument("--root", help="dataset root used by the fresh-splits loader")
             sub.add_argument("--cache-dir", help="frozen feature cache directory")
         if mode == "final":
             sub.add_argument("--checkpoint", type=Path, required=True)

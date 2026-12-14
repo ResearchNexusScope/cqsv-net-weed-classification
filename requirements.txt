@@ -10,6 +10,7 @@ seaborn>=0.13,<0.14
 Pillow>=10,<12
 joblib>=1.3,<2
 pytest>=8,<10
+pyarrow>=14  # required to read the DeepWeeds parquet release
 
 # Model training
 torch>=2.2,<3

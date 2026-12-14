@@ -1,4 +1,5 @@
 quantum_env/
+.venv/
 .ipynb_checkpoints/
 runs/
 saved_models/

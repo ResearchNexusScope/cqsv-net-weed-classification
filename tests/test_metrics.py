@@ -141,3 +141,70 @@ def test_multipletests_skips_cleanly_without_statsmodels():
         assert out["pvals_corrected"] is None
         assert out["reject"] is None
         assert out["reason"]
+
+
+def test_classification_metrics_binary_fixture():
+    """The full binary suite agrees with hand-computed counts and averages."""
+    y_true = np.array([1] * 8 + [0] * 2)
+    y_pred = np.array([1] * 6 + [0] * 2 + [1] + [0])
+    prob = np.array([[0.2, 0.8]] * 6 + [[0.6, 0.4]] * 2 + [[0.3, 0.7]] + [[0.9, 0.1]])
+    out = metrics.classification_metrics(y_true, y_pred, prob, ["non-weed", "weed"])
+
+    assert out["n_samples"] == 10
+    assert out["n_classes"] == 2
+    assert out["confusion_matrix"] == [[1, 1], [2, 6]]
+    assert out["accuracy"] == pytest.approx(0.7)
+    assert out["per_class"][1]["precision"] == pytest.approx(6 / 7)
+    assert out["per_class"][1]["recall"] == pytest.approx(6 / 8)
+    assert out["per_class"][1]["f1"] == pytest.approx(2 * (6 / 7) * (6 / 8) / ((6 / 7) + (6 / 8)))
+    assert out["per_class"][0]["support"] == 2
+    assert out["per_class"][1]["support"] == 8
+    assert out["roc_auc"] is not None
+    assert out["pr_auc"] is not None
+    assert out["classification_report"] is not None
+    assert -1.0 <= out["mcc"] <= 1.0
+    assert -1.0 <= out["cohens_kappa"] <= 1.0
+    # Every value must survive strict JSON serialisation.
+    import json
+
+    json.dumps(out, allow_nan=False)
+
+
+def test_classification_metrics_multiclass_per_class():
+    """Per-class precision/recall/F1 and macro averages match sklearn."""
+    y_true = np.array([0, 1, 2, 0, 1, 2, 0, 2])
+    y_pred = np.array([0, 1, 2, 0, 2, 1, 0, 2])
+    out = metrics.classification_metrics(y_true, y_pred, class_names=["a", "b", "c"])
+    assert out["n_classes"] == 3
+    assert len(out["per_class"]) == 3
+    assert len(out["confusion_matrix"]) == 3
+    assert out["score_available"] is False
+    assert out["roc_auc"] is None
+    # Class 0 is perfectly recovered; classes 1 and 2 each lose one row.
+    assert out["per_class"][0]["f1"] == pytest.approx(1.0)
+    assert out["per_class"][2]["recall"] == pytest.approx(2 / 3)
+    assert out["per_class"][1]["recall"] == pytest.approx(0.5)
+
+
+def test_write_metrics_report_artifacts(tmp_path):
+    """write_metrics_report emits JSON, CSV, text report and confusion PNGs."""
+    y_true = np.array([0, 1, 0, 1, 1, 0])
+    y_pred = np.array([0, 1, 1, 1, 0, 0])
+    prob = np.array([[0.8, 0.2], [0.2, 0.8], [0.4, 0.6],
+                     [0.1, 0.9], [0.6, 0.4], [0.9, 0.1]])
+    result = metrics.write_metrics_report(
+        tmp_path, y_true, y_pred, y_score=prob, class_names=["crop", "weed"],
+        prefix="deepweeds_val", title="synthetic",
+    )
+    paths = result["paths"]
+    for key in (
+        "metrics_json",
+        "per_class_csv",
+        "classification_report_txt",
+        "confusion_matrix_png",
+        "confusion_matrix_normalized_png",
+        "roc_curve_png",
+        "pr_curve_png",
+    ):
+        assert paths[key] and __import__("pathlib").Path(paths[key]).exists(), key
+    assert result["metrics"]["accuracy"] == pytest.approx(4 / 6)
